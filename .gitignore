@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Generated transfer artifacts
+*.avi
+*.mp4
+*.mov
+*.mkv
+frames/
+out/
+decoded/
+decode/
+dist-py312-offline
+wheelhouse-py312
+image-to-qrcode-py312-win_amd64-offline.zip
