@@ -42,6 +42,18 @@ PROFILES: dict[str, Profile] = {
         qr_border=4,
         qr_box_size=8,
     ),
+    "mp4-safe": Profile(
+        name="mp4-safe",
+        frame_size=1080,
+        fps=1.0,
+        chunk_size=128,
+        repeat=6,
+        manifest_repeat=12,
+        parity_percent=100,
+        group_size=16,
+        qr_border=6,
+        qr_box_size=8,
+    ),
 }
 
 

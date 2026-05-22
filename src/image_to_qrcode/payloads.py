@@ -70,6 +70,54 @@ class DecodeResult:
     stats: DecodeStats
 
 
+@dataclass(frozen=True)
+class GroupDecodeStatus:
+    group: int
+    group_total: int
+    data_found: int
+    parity_found: int
+    missing_indexes: list[int]
+
+    @property
+    def missing_count(self) -> int:
+        return len(self.missing_indexes)
+
+    @property
+    def needed_parity(self) -> int:
+        return self.missing_count
+
+    @property
+    def recoverable(self) -> bool:
+        return self.missing_count <= self.parity_found
+
+
+@dataclass(frozen=True)
+class PayloadAnalysis:
+    manifest: dict[str, Any] | None
+    meta: dict[str, Any] | None
+    file_id: str | None
+    total_chunks: int
+    chunk_size: int
+    group_size: int
+    data: dict[int, bytes]
+    parity: dict[tuple[int, int], ParityShard]
+    duplicate_frames: int
+    foreign_frames: int
+    group_statuses: list[GroupDecodeStatus]
+
+    @property
+    def manifest_found(self) -> bool:
+        return self.manifest is not None
+
+    @property
+    def recoverable(self) -> bool:
+        return self.manifest_found and all(status.recoverable for status in self.group_statuses)
+
+    @property
+    def problem_groups(self) -> list[GroupDecodeStatus]:
+        return [status for status in self.group_statuses if status.missing_count]
+
+
 def build_payloads(data: bytes, input_meta: dict[str, Any], profile: Profile) -> EncodedPayloads:
     chunks = split_chunks(data, profile.chunk_size)
     file_id = uuid.uuid4().hex
@@ -118,14 +166,79 @@ def build_payloads(data: bytes, input_meta: dict[str, Any], profile: Profile) ->
 
 
 def decode_payload_objects(objects: list[dict[str, Any]], *, scanned_frames: int) -> DecodeResult:
+    analysis = analyze_payload_objects(objects)
+    if analysis.manifest is None or analysis.meta is None or analysis.file_id is None:
+        raise ValueError("No manifest frame was decoded.")
+
+    meta = analysis.meta
+    total = analysis.total_chunks
+    chunk_size = analysis.chunk_size
+    group_size = analysis.group_size
+    data = analysis.data
+    parity = analysis.parity
+
+    if len(data) == total:
+        payload = b"".join(data[i] for i in range(total))
+        recovered = False
+    else:
+        unrecoverable = [status for status in analysis.problem_groups if not status.recoverable]
+        if unrecoverable:
+            raise ValueError(format_unrecoverable_groups(unrecoverable))
+        parity_by_group: dict[int, list[ParityShard]] = {}
+        for shard in parity.values():
+            parity_by_group.setdefault(shard.group, []).append(shard)
+        try:
+            chunks = recover_chunks(
+                data,
+                parity_by_group,
+                total=total,
+                chunk_size=chunk_size,
+                group_size=group_size,
+            )
+        except ValueError as exc:
+            raise ValueError(f"{exc}\n{format_group_summary(analysis.problem_groups)}") from exc
+        payload = b"".join(chunks)
+        recovered = True
+
+    payload = payload[: int(meta["payload_size"])]
+    digest = sha256_bytes(payload)
+    if digest != meta["payload_sha256"]:
+        raise ValueError(
+            f"Payload SHA-256 mismatch after decode: expected {meta['payload_sha256']}, got {digest}"
+        )
+
+    stats = DecodeStats(
+        scanned_frames=scanned_frames,
+        decoded_frames=len(objects),
+        duplicate_frames=analysis.duplicate_frames,
+        data_shards=len(data),
+        parity_shards=len(parity),
+        recovered_with_parity=recovered,
+    )
+    return DecodeResult(payload=payload, meta=meta, stats=stats)
+
+
+def analyze_payload_objects(objects: list[dict[str, Any]]) -> PayloadAnalysis:
     manifests = [obj for obj in objects if obj.get("kind") == "manifest"]
     if not manifests:
-        raise ValueError("No manifest frame was decoded.")
+        return PayloadAnalysis(
+            manifest=None,
+            meta=None,
+            file_id=None,
+            total_chunks=0,
+            chunk_size=0,
+            group_size=0,
+            data={},
+            parity={},
+            duplicate_frames=0,
+            foreign_frames=0,
+            group_statuses=[],
+        )
 
     manifest = manifests[0]
     _validate_version(manifest)
     meta = dict(manifest["meta"])
-    file_id = manifest["file_id"]
+    file_id = str(manifest["file_id"])
     total = int(meta["total_chunks"])
     chunk_size = int(meta["chunk_size"])
     group_size = int(meta["group_size"])
@@ -133,10 +246,12 @@ def decode_payload_objects(objects: list[dict[str, Any]], *, scanned_frames: int
     data: dict[int, bytes] = {}
     parity: dict[tuple[int, int], ParityShard] = {}
     duplicates = 0
-
+    foreign = 0
     seen_keys: set[tuple[str, int, int]] = set()
+
     for obj in objects:
         if obj.get("file_id") != file_id:
+            foreign += 1
             continue
         _validate_version(obj)
         kind = obj.get("kind")
@@ -164,39 +279,71 @@ def decode_payload_objects(objects: list[dict[str, Any]], *, scanned_frames: int
                 data=b64d(obj["data"]),
             )
 
-    if len(data) == total:
-        payload = b"".join(data[i] for i in range(total))
-        recovered = False
-    else:
-        parity_by_group: dict[int, list[ParityShard]] = {}
-        for shard in parity.values():
-            parity_by_group.setdefault(shard.group, []).append(shard)
-        chunks = recover_chunks(
-            data,
-            parity_by_group,
-            total=total,
-            chunk_size=chunk_size,
-            group_size=group_size,
-        )
-        payload = b"".join(chunks)
-        recovered = True
-
-    payload = payload[: int(meta["payload_size"])]
-    digest = sha256_bytes(payload)
-    if digest != meta["payload_sha256"]:
-        raise ValueError(
-            f"Payload SHA-256 mismatch after decode: expected {meta['payload_sha256']}, got {digest}"
-        )
-
-    stats = DecodeStats(
-        scanned_frames=scanned_frames,
-        decoded_frames=len(objects),
+    statuses = build_group_statuses(data, parity, total=total, group_size=group_size)
+    return PayloadAnalysis(
+        manifest=manifest,
+        meta=meta,
+        file_id=file_id,
+        total_chunks=total,
+        chunk_size=chunk_size,
+        group_size=group_size,
+        data=data,
+        parity=parity,
         duplicate_frames=duplicates,
-        data_shards=len(data),
-        parity_shards=len(parity),
-        recovered_with_parity=recovered,
+        foreign_frames=foreign,
+        group_statuses=statuses,
     )
-    return DecodeResult(payload=payload, meta=meta, stats=stats)
+
+
+def build_group_statuses(
+    data: dict[int, bytes],
+    parity: dict[tuple[int, int], ParityShard],
+    *,
+    total: int,
+    group_size: int,
+) -> list[GroupDecodeStatus]:
+    statuses: list[GroupDecodeStatus] = []
+    group_count = math.ceil(total / group_size) if total else 0
+    for group in range(group_count):
+        start = group * group_size
+        group_total = min(group_size, total - start)
+        missing = [index for index in range(start, start + group_total) if index not in data]
+        parity_found = sum(
+            1 for shard in parity.values() if shard.group == group and shard.group_total == group_total
+        )
+        statuses.append(
+            GroupDecodeStatus(
+                group=group,
+                group_total=group_total,
+                data_found=group_total - len(missing),
+                parity_found=parity_found,
+                missing_indexes=missing,
+            )
+        )
+    return statuses
+
+
+def format_unrecoverable_groups(groups: list[GroupDecodeStatus]) -> str:
+    first = groups[0]
+    return (
+        f"group {first.group} only has {first.data_found}/{first.group_total} data shards "
+        f"and {first.parity_found} usable parity shards; needs {first.needed_parity} parity shards "
+        f"to recover. Missing data indexes: {first.missing_indexes}\n"
+        f"{format_group_summary(groups)}"
+    )
+
+
+def format_group_summary(groups: list[GroupDecodeStatus]) -> str:
+    lines = ["Shard recovery summary:"]
+    for status in groups[:10]:
+        lines.append(
+            f"- group {status.group}: data_found={status.data_found}/{status.group_total}, "
+            f"parity_found={status.parity_found}, missing_count={status.missing_count}, "
+            f"needed_parity={status.needed_parity}, recoverable={status.recoverable}"
+        )
+    if len(groups) > 10:
+        lines.append(f"- ... {len(groups) - 10} more problem groups")
+    return "\n".join(lines)
 
 
 def dumps_payload(obj: dict[str, Any]) -> str:
